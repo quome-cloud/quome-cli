@@ -166,6 +166,7 @@ pub async fn connect(o: ConnectOpts, deps: &Deps<'_>) -> Result<Connected> {
         clients: vec![],
         scopes: vec![SCOPE.into()],
         org: o.org,
+        hybrid: false,
     };
     let out = connect::run(opts, deps).await.map_err(|e| match e {
         QuomeError::CloudNotYetConnected => QuomeError::Usage(
