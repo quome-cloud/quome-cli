@@ -23,6 +23,7 @@ Options:
       --client <CLIENT>    Set up only these clients: claude, codex, opencode, antigravity (default: every installed client)
       --scope <SCOPE>      Ask the approval for only these capabilities (repeatable, or comma-separated)
       --org <ORG>          The organization (slug) the approval must be for
+      --hybrid-key         Also create a post-quantum (hybrid Ed25519 + ML-DSA-65) key and sign this agent's assertions with it. The sign-in service must accept hybrid agent keys
       --json               Output as JSON
   -h, --help               Print help
 ```
@@ -59,6 +60,17 @@ If the console will not make the link, the command stops waiting at once, prints
 With `--org <slug>` the message names the organization (`organization "acme"`). Any other code prints `The console refused this link (<code>)`; nothing else the page sends is printed. The same applies to `quome models connect` and `quome desktop connect`.
 
 The loopback contract: the console page sends a CORS preflight, then `POST http://127.0.0.1:<port>/callback` with `Content-Type: application/json` and the body `{"state":"<state>","refused":"<code>"}`. The listener allows the issuer's origin and the console's origin, and answers with the allow-origin the request's `Origin` header names (anything else gets the issuer's origin). A refusal with the wrong `state` is answered `403` and the wait goes on; with the right one, `200` with `{"state":"<state>"}`, and the command ends.
+
+### A post-quantum key: `--hybrid-key`
+
+Off unless you ask for it. With `--hybrid-key` the CLI also makes a hybrid key: an Ed25519 key and an ML-DSA-65 key (FIPS 204) used together, so the agent's proof of its key holds as long as either algorithm does. The agent's Ed25519 key stays its identity; the hybrid key is what it signs with.
+
+1. **A quick check first.** Before a browser opens, the CLI reads the service's discovery document. If it does not list `QC1-Ed25519-MLDSA65`, the service takes no post-quantum keys at all and the command stops: `This sign-in service does not offer post-quantum keys at all (its discovery does not list QC1-Ed25519-MLDSA65). Run the command again without --hybrid-key to connect with an Ed25519 key only.` If it is listed, that only shows the service knows the algorithm for client keys, not that it registers agent keys; the CLI says so, and step 3 decides.
+2. **The page shows two fingerprints.** The CLI prints a second line, `Post-quantum key: SHA256:…`, and adds the hybrid public key to the link (`hx`). The page shows both; compare both.
+3. **The approval must name the key.** The page hands back the name the sign-in service registered the hybrid key under. If it is missing or different, the command stops, saves nothing, and leaves any earlier connection as it was. The approval did create a new agent: the message names it by its principal, its delegation and its key fingerprint (never by display name alone, since your working agent very likely has the same name). Revoke that new agent under Agents, keep the one you already had, then run the command again without `--hybrid-key`. The new agent's key was never saved, so it cannot be used meanwhile.
+4. **Every token request is signed with the hybrid key.** The actor assertion's header is `{"alg":"QC1-Ed25519-MLDSA65","typ":"JWT","kid":"<hybrid key name>"}`; its claims are the same as without the option. The signature is the Ed25519 signature followed by the ML-DSA-65 one (3,373 bytes); the assertion is about 4.7 KB.
+
+The hybrid key is stored in the same place as the Ed25519 key (the table below), in the same entry. Without `--hybrid-key` nothing changes: the link, the stored entry and every token request are byte for byte what they were. To go back to Ed25519 only, run `quome connect` again without the option. An older CLI reading a profile connected with `--hybrid-key` ignores the hybrid key, signs with Ed25519, and is refused: connect again.
 
 ### The agent name
 

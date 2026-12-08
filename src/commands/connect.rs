@@ -80,6 +80,10 @@ pub struct Args {
     /// The organization (slug) the approval must be for
     #[arg(long)]
     org: Option<String>,
+    /// Also create a post-quantum (hybrid Ed25519 + ML-DSA-65) key and sign this agent's
+    /// assertions with it. The sign-in service must accept hybrid agent keys.
+    #[arg(long)]
+    hybrid_key: bool,
     /// Output as JSON
     #[arg(long)]
     json: bool,
@@ -145,6 +149,8 @@ pub struct Options {
     pub scopes: Vec<String>,
     /// Organization the approval must be for; `None` accepts whichever is approved.
     pub org: Option<String>,
+    /// `--hybrid-key`: register a hybrid key beside the Ed25519 key and sign with it.
+    pub hybrid: bool,
 }
 
 #[derive(Debug)]
@@ -276,6 +282,10 @@ pub fn connect_url(
         port,
         e(state)
     );
+    // Only with `--hybrid-key`: the hybrid public key, registered beside `x`.
+    if let Some(h) = key.hybrid() {
+        url.push_str(&format!("&hx={}", e(&h.public_b64())));
+    }
     if !scopes.is_empty() {
         url.push_str(&format!(
             "&scope={}",
@@ -286,6 +296,63 @@ pub fn connect_url(
         url.push_str(&format!("&org={}", utf8_percent_encode(org, READABLE)));
     }
     url
+}
+
+const WITHOUT_HYBRID: &str = "Run the command again without --hybrid-key to connect with an \
+     Ed25519 key only.";
+
+/// The refusal text, with a hint when the link carried a hybrid key.
+fn refusal_text(code: Option<&str>, org: Option<&str>, hybrid: bool) -> String {
+    let m = loopback::refusal_message(code, org);
+    if hybrid {
+        format!(
+            "{m} If the page said this sign-in service does not accept post-quantum agent keys: \
+             {WITHOUT_HYBRID}"
+        )
+    } else {
+        m
+    }
+}
+
+/// Before a browser is opened for `--hybrid-key`: a quick, one-sided check. Discovery lists the
+/// algorithms the sign-in service takes for client assertions; if the hybrid one is missing, it
+/// cannot take a post-quantum agent key either, and the command stops here. If it is listed,
+/// that proves nothing about agent keys (discovery has no signal for them): the real gate is
+/// the `hybrid_kid` the approval must hand back.
+async fn require_hybrid_support(issuer: &str) -> Result<()> {
+    let http = reqwest::Client::builder()
+        .https_only(!crate::url_policy::is_loopback_http(issuer))
+        .connect_timeout(crate::cloud::auth::CONNECT_TIMEOUT)
+        .timeout(crate::cloud::auth::REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_default();
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
+    let resp = http.get(&url).send().await?;
+    if !resp.status().is_success() {
+        return Err(QuomeError::ApiError(format!(
+            "Quome Cloud sign-in discovery failed ({})",
+            resp.status()
+        )));
+    }
+    let v: serde_json::Value = resp.json().await.unwrap_or_default();
+    let offered = v["token_endpoint_auth_signing_alg_values_supported"]
+        .as_array()
+        .is_some_and(|a| {
+            a.iter()
+                .any(|x| x.as_str() == Some(crate::cloud::hybrid::ALG))
+        });
+    if offered {
+        Ok(())
+    } else {
+        Err(QuomeError::Usage(format!(
+            "This sign-in service does not offer post-quantum keys at all (its discovery does \
+             not list {}). {WITHOUT_HYBRID}",
+            crate::cloud::hybrid::ALG
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -453,7 +520,21 @@ pub async fn run(opts: Options, deps: &Deps<'_>) -> Result<Outcome> {
         .profiles
         .contains_key(&profile_name);
 
-    let key = AgentKey::generate();
+    // `--hybrid-key`: ask the sign-in service first, so an old one is a plain answer here and
+    // never a browser page that cannot register the key.
+    if opts.hybrid {
+        require_hybrid_support(&issuer).await?;
+        (deps.say)(
+            "The sign-in service offers post-quantum keys; whether it registers this agent's \
+             post-quantum key is checked after you approve.",
+        );
+    }
+    let key = if opts.hybrid {
+        AgentKey::generate_hybrid()?
+    } else {
+        AgentKey::generate()
+    };
+    let hybrid_kid = key.hybrid().map(|h| h.kid());
     let jkt = key.jkt();
     let state = new_state();
     let listener = Listener::bind()?;
@@ -468,6 +549,9 @@ pub async fn run(opts: Options, deps: &Deps<'_>) -> Result<Outcome> {
     );
 
     (deps.say)(&format!("Key fingerprint: {}", fingerprint(&jkt)));
+    if let Some(k) = &hybrid_kid {
+        (deps.say)(&format!("Post-quantum key: {}", fingerprint(k)));
+    }
     (deps.say)(&format!("Opening {url}"));
     if (deps.open)(&url).is_err() {
         (deps.say)("Could not open a browser; open the URL above to continue.");
@@ -482,12 +566,39 @@ pub async fn run(opts: Options, deps: &Deps<'_>) -> Result<Outcome> {
             .await
             .map_err(|e| QuomeError::CloudState(format!("listener failed: {e}")))?
             .map_err(|e| match e {
-                QuomeError::ConsoleRefused(code) => QuomeError::Usage(loopback::refusal_message(
+                QuomeError::ConsoleRefused(code) => QuomeError::Usage(refusal_text(
                     code.as_deref(),
                     opts.org.as_deref(),
+                    opts.hybrid,
                 )),
                 e => e,
             })?;
+
+    // The page hands back the kid the sign-in service registered the hybrid key under. None (a
+    // service or page that does not know hybrid keys) or another kid means the approved agent
+    // is not this key: keep nothing. The approval names a key that only this process held, and
+    // it is gone when the process ends.
+    if let Some(want) = &hybrid_kid {
+        if cb.hybrid_kid.as_deref() != Some(want.as_str()) {
+            // Named by what is unique to it: display names repeat ("Claude Code on <host>"),
+            // and the working agent from an earlier connect very likely has the same one.
+            return Err(QuomeError::Usage(format!(
+                "The approval did not register this agent's post-quantum key{}. Nothing was \
+                 saved. This approval created a new agent: {} (delegation {}, key fingerprint \
+                 {}). Revoke that new agent under Agents in the console; its key was never \
+                 saved, so it cannot be used. Any connection you already had is a different \
+                 agent and keeps working: keep it. Then: {WITHOUT_HYBRID}",
+                if cb.hybrid_kid.is_some() {
+                    " (it names a different key)"
+                } else {
+                    ""
+                },
+                cb.agent_principal,
+                cb.delegation_id,
+                fingerprint(&jkt),
+            )));
+        }
+    }
 
     let mut profile = Profile {
         edition: "cloud".into(),
@@ -845,6 +956,7 @@ pub async fn execute(args: Args) -> Result<()> {
         clients: args.client,
         scopes: args.scope,
         org: args.org,
+        hybrid: args.hybrid_key,
     };
     let out = run(opts, &deps).await?;
     let p = &out.profile;
@@ -877,6 +989,8 @@ pub async fn execute(args: Args) -> Result<()> {
 mod tests {
     use super::*;
     use crate::cloud::keys::FileStore;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::Digest;
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
     use wiremock::matchers::{method, path};
@@ -1031,6 +1145,257 @@ mod tests {
         assert_eq!(
             connect_url("https://console.x", "mac", &k, 4242, "st", &[], None),
             want
+        );
+    }
+
+    #[test]
+    fn hybrid_key_is_off_by_default_and_its_public_half_rides_in_hx() {
+        assert!(!Args::try_parse_from(["connect"]).unwrap().hybrid_key);
+        assert!(
+            Args::try_parse_from(["connect", "--hybrid-key"])
+                .unwrap()
+                .hybrid_key
+        );
+        let k = AgentKey::generate_hybrid().unwrap();
+        let jkt = k.jkt();
+        let u = connect_url(
+            "https://console.x",
+            "mac",
+            &k,
+            4242,
+            "st",
+            &["a".to_string()],
+            Some("acme"),
+        );
+        // The Ed25519 members exactly as without it; `hx` after `state`, before scope and org.
+        let want = format!(
+            "https://console.x/connect?name=mac&x={}&kid={}&jkt={}&port=4242&state=st&hx={}\
+             &scope=a&org=acme",
+            utf8_percent_encode(&k.x_b64(), NON_ALPHANUMERIC),
+            utf8_percent_encode(&jkt, NON_ALPHANUMERIC),
+            utf8_percent_encode(&jkt, NON_ALPHANUMERIC),
+            utf8_percent_encode(&k.hybrid().unwrap().public_b64(), NON_ALPHANUMERIC),
+        );
+        assert_eq!(u, want);
+        let q: std::collections::HashMap<_, _> = reqwest::Url::parse(&u)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(q["hx"].len(), 2646);
+    }
+
+    async fn mount_auth_hybrid(s: &MockServer, advertised: bool) {
+        let mut doc = serde_json::json!({"token_endpoint": format!("{}/oauth/token", s.uri())});
+        if advertised {
+            doc["token_endpoint_auth_signing_alg_values_supported"] =
+                serde_json::json!(["EdDSA", "QC1-Ed25519-MLDSA65"]);
+        }
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(doc))
+            .mount(s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "AT", "token_type": "Bearer", "expires_in": 3600
+            })))
+            .mount(s)
+            .await;
+    }
+
+    fn hybrid_opts(s: &MockServer, profile: &str) -> Options {
+        Options {
+            hybrid: true,
+            ..opts(s, profile)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hybrid_connect_stores_the_hybrid_key_and_exchanges_with_it() {
+        let s = MockServer::start().await;
+        mount_auth_hybrid(&s, true).await;
+        mount_me(&s, 0).await;
+        let h = Harness::new(ran(true));
+        let out = h
+            .connect(
+                hybrid_opts(&s, "work"),
+                "del-1",
+                "mac",
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap();
+        let store = FileStore {
+            dir: h.home.path().join(".quome"),
+        };
+        let (k, _) = AgentKey::load_from(&store, "work").unwrap();
+        // The Ed25519 key stays the agent's identity; the hybrid key is beside it.
+        assert_eq!(k.jkt(), out.profile.jkt);
+        assert_eq!(out.profile.kid, out.profile.jkt);
+        let hk = k.hybrid().expect("hybrid key stored");
+        let opened = h.opened.borrow()[0].clone();
+        let q: std::collections::HashMap<_, _> = reqwest::Url::parse(&opened)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(q["hx"], hk.public_b64());
+        let said = h.said.borrow().join("\n");
+        assert!(said.contains("Post-quantum key: SHA256:"), "{said}");
+        // The discovery list is about client assertions: it does not promise agent keys, so
+        // the command says the approval is what decides.
+        assert!(
+            said.contains(
+                "whether it registers this agent's post-quantum key is checked after you approve"
+            ),
+            "{said}"
+        );
+        // The exchange carried a hybrid actor assertion under the hybrid kid.
+        let reqs = s.received_requests().await.unwrap();
+        let tok = reqs
+            .iter()
+            .find(|r| r.url.path() == "/oauth/token")
+            .unwrap();
+        let body = String::from_utf8(tok.body.clone()).unwrap();
+        let form: std::collections::HashMap<String, String> =
+            reqwest::Url::parse(&format!("http://x/?{body}"))
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect();
+        let header = form["actor_token"].split('.').next().unwrap().to_string();
+        assert_eq!(
+            String::from_utf8(URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap(),
+            format!(
+                r#"{{"alg":"QC1-Ed25519-MLDSA65","typ":"JWT","kid":"{}"}}"#,
+                hk.kid()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_service_that_does_not_offer_hybrid_keys_is_refused_before_the_browser() {
+        let s = MockServer::start().await;
+        mount_auth_hybrid(&s, false).await;
+        let h = Harness::new(ran(true));
+        let started = Instant::now();
+        let err = h
+            .connect(
+                hybrid_opts(&s, "work"),
+                "del-1",
+                "mac",
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let msg = err.to_string();
+        // Absence of the algorithm is a sure no; its presence is no proof of agent support.
+        assert!(
+            msg.contains("does not offer post-quantum keys at all"),
+            "{msg}"
+        );
+        assert!(!msg.contains("agent keys yet"), "{msg}");
+        assert!(msg.contains("without --hybrid-key"), "{msg}");
+        assert!(h.opened.borrow().is_empty());
+        assert!(!h.home.path().join(".quome/cloud.json").exists());
+        assert!(!h.home.path().join(".quome/cloud-work.key").exists());
+    }
+
+    /// A sign-in service whose page drops the hybrid key (or names another) registers an
+    /// Ed25519-only agent: the command says so, keeps nothing, and the old connection stays.
+    #[tokio::test]
+    async fn an_approval_without_the_hybrid_key_is_not_kept() {
+        for hk in [Hk::Omit, Hk::Wrong] {
+            let s = MockServer::start().await;
+            mount_auth_hybrid(&s, true).await;
+            mount_me(&s, 0).await;
+            let h = Harness::new(ran(true));
+            h.connect(
+                opts(&s, "work"),
+                "del-old",
+                "mac",
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap();
+            let state_path = h.home.path().join(".quome/cloud.json");
+            let key_path = h.home.path().join(".quome/cloud-work.key");
+            let before = (
+                std::fs::read(&state_path).unwrap(),
+                std::fs::read(&key_path).unwrap(),
+            );
+            let store = FileStore {
+                dir: h.home.path().join(".quome"),
+            };
+            let said = RefCell::new(Vec::<String>::new());
+            let say = |s: &str| said.borrow_mut().push(s.to_string());
+            // Same display name as the working agent ("Claude Code on mac"); another principal.
+            let open = |u: &str| {
+                page_with(u, "del-new", h.log.clone(), hk, "agent:acme/new-2");
+                Ok(())
+            };
+            let deps = Deps {
+                home: h.home.path().to_path_buf(),
+                store: &store,
+                open: &open,
+                claude: &h.claude,
+                runner: &h.runner,
+                on_path: &|_: &str| false,
+                env: &crate::cloud::clients::no_env,
+                say: &say,
+                hostname: "mac".into(),
+                listen_timeout: Duration::from_secs(20),
+                retry_interval: Duration::from_millis(20),
+                retry_total: Duration::from_millis(100),
+            };
+            let err = run(hybrid_opts(&s, "work"), &deps).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("post-quantum key"), "{msg}");
+            assert!(msg.contains("without --hybrid-key"), "{msg}");
+            // The leftover is named unambiguously: the new agent's principal, its delegation and
+            // the key fingerprint printed earlier; never the working agent's.
+            let fp = said
+                .borrow()
+                .iter()
+                .find_map(|l| l.strip_prefix("Key fingerprint: ").map(str::to_string))
+                .unwrap();
+            assert!(msg.contains("agent:acme/new-2"), "{msg}");
+            assert!(msg.contains("del-new"), "{msg}");
+            assert!(msg.contains(&fp), "{msg}");
+            assert!(msg.contains("new agent"), "{msg}");
+            assert!(msg.contains("keep"), "{msg}");
+            assert!(!msg.contains("agent-principal"), "{msg}");
+            assert!(!msg.contains("del-old"), "{msg}");
+            assert!(!msg.contains("Revoke the agent named"), "{msg}");
+            assert_eq!(
+                (
+                    std::fs::read(&state_path).unwrap(),
+                    std::fs::read(&key_path).unwrap()
+                ),
+                before
+            );
+            // No exchange was attempted with the new approval.
+            let tokens = s
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/oauth/token")
+                .count();
+            assert_eq!(tokens, 1, "only the earlier, Ed25519 connect exchanged");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_a_hybrid_link_says_to_run_without_the_option() {
+        let m = refusal_text(Some("access_denied"), None, true);
+        assert!(m.contains("without --hybrid-key"), "{m}");
+        assert_eq!(
+            refusal_text(Some("access_denied"), None, false),
+            loopback::refusal_message(Some("access_denied"), None)
         );
     }
 
@@ -1191,18 +1556,42 @@ mod tests {
             clients: vec![],
             scopes: vec![],
             org: None,
+            hybrid: false,
         }
     }
 
     type PageLog = Arc<Mutex<Vec<String>>>;
 
+    /// What the "browser" says about a hybrid key in the link.
+    #[derive(Clone, Copy)]
+    enum Hk {
+        /// The kid of the key in the link, as a sign-in service that registered it does.
+        Echo,
+        /// Nothing, as a sign-in service that does not know hybrid keys does.
+        Omit,
+        /// Some other kid.
+        Wrong,
+    }
+
     /// The "browser": checks the loopback's refusals, then delivers the delegation.
     fn page(url: &str, delegation: &str, log: PageLog) {
+        page_with(url, delegation, log, Hk::Echo, "agent-principal")
+    }
+
+    fn page_with(url: &str, delegation: &str, log: PageLog, hk: Hk, principal: &str) {
+        let principal = principal.to_string();
         let parsed = reqwest::Url::parse(url).unwrap();
         let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
         let cb = format!("http://127.0.0.1:{}/callback", q["port"]);
         let state = q["state"].clone();
         let delegation = delegation.to_string();
+        let hybrid_kid = q.get("hx").and_then(|hx| match hk {
+            Hk::Echo => Some(URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(
+                format!(r#"{{"alg":"QC1-Ed25519-MLDSA65","kty":"AKP","pub":"{hx}"}}"#).as_bytes(),
+            ))),
+            Hk::Omit => None,
+            Hk::Wrong => Some("not-the-kid".to_string()),
+        });
         tokio::spawn(async move {
             let c = reqwest::Client::new();
             let pre = c
@@ -1219,8 +1608,11 @@ mod tests {
             log.lock()
                 .unwrap()
                 .push(format!("wrong {}", r.status().as_u16()));
-            let ok = serde_json::json!({"state":state,"vrc":"VRC-1","delegation_id":delegation,
-                "agent_principal":"agent-principal","expires_at":"2027-01-02T03:04:05Z"});
+            let mut ok = serde_json::json!({"state":state,"vrc":"VRC-1","delegation_id":delegation,
+                "agent_principal":principal,"expires_at":"2027-01-02T03:04:05Z"});
+            if let Some(k) = hybrid_kid {
+                ok["hybrid_kid"] = serde_json::Value::String(k);
+            }
             let r = c.post(&cb).json(&ok).send().await.unwrap();
             let status = r.status().as_u16();
             let echo: serde_json::Value = r.json().await.unwrap();

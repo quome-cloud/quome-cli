@@ -28,6 +28,10 @@ pub struct Callback {
     /// RFC 3339. The connect page sends unix seconds; a string is kept as given.
     #[serde(deserialize_with = "expiry_rfc3339")]
     pub expires_at: String,
+    /// Only for a link that carried a hybrid key (`hx`): the kid the sign-in service
+    /// registered it under.
+    #[serde(default)]
+    pub hybrid_kid: Option<String>,
 }
 
 fn expiry_rfc3339<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {

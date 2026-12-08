@@ -109,7 +109,7 @@ impl TokenSource {
                 e
             }
         };
-        let jwt = self.actor_token(&endpoint);
+        let jwt = self.actor_token(&endpoint)?;
         let resp = self
             .http
             .post(&endpoint)
@@ -156,13 +156,13 @@ impl TokenSource {
             .ok_or(QuomeError::InvalidResponse)
     }
 
-    /// The signed actor-token JWT (EdDSA), audience = the token endpoint.
-    fn actor_token(&self, audience: &str) -> String {
+    /// The signed actor-token JWT, audience = the token endpoint: EdDSA, or the hybrid
+    /// algorithm under the hybrid key's kid when the agent was connected with one.
+    fn actor_token(&self, audience: &str) -> Result<String, QuomeError> {
         let iat = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let header = serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": self.kid});
         let claims = serde_json::json!({
             "iss": self.principal,
             "sub": self.principal,
@@ -171,13 +171,17 @@ impl TokenSource {
             "exp": iat + 120,
             "jti": uuid::Uuid::new_v4().to_string(),
         });
+        if let Some(h) = self.key.hybrid() {
+            return super::hybrid::sign_jwt(h, &claims);
+        }
+        let header = serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": self.kid});
         let signing_input = format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
         let sig = self.key.sign(signing_input.as_bytes());
-        format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig))
+        Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
     }
 }
 
@@ -222,6 +226,10 @@ pub(crate) mod tests {
             org_slug: "acme".into(),
             apps_domain: "apps.example".into(),
         }
+    }
+
+    fn sig_len(part: &str) -> usize {
+        URL_SAFE_NO_PAD.decode(part).unwrap().len()
     }
 
     async fn mount_discovery(s: &MockServer) {
@@ -285,6 +293,12 @@ pub(crate) mod tests {
             dec(parts[0]),
             serde_json::json!({"alg":"EdDSA","typ":"JWT","kid":"kid-1"})
         );
+        // Byte for byte, as before the opt-in hybrid key existed.
+        assert_eq!(
+            parts[0],
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT","kid":"kid-1"}"#)
+        );
+        assert_eq!(sig_len(parts[2]), 64);
         let c = dec(parts[1]);
         assert_eq!(c["iss"], "agent:abc");
         assert_eq!(c["sub"], "agent:abc");
@@ -303,6 +317,66 @@ pub(crate) mod tests {
         );
         vk.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
             .unwrap();
+    }
+
+    /// With a hybrid key the actor token names the hybrid algorithm and the key's kid, carries
+    /// the same claims, and its signature is both halves over the signing input.
+    #[tokio::test]
+    async fn a_hybrid_key_signs_the_actor_token_with_the_hybrid_algorithm() {
+        let s = MockServer::start().await;
+        mount_discovery(&s).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(token_resp(3600))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let key = AgentKey::generate_hybrid().unwrap();
+        let kid = key.hybrid().unwrap().kid();
+        let public = key.hybrid().unwrap().public_key().to_vec();
+        let ts = TokenSource::new(&profile(&s.uri()), key, "the-vrc".into());
+        assert_eq!(ts.access_token().await.unwrap(), "AT");
+        let reqs = s.received_requests().await.unwrap();
+        let req = reqs
+            .iter()
+            .find(|r| r.url.path() == "/oauth/token")
+            .unwrap();
+        let body = String::from_utf8(req.body.clone()).unwrap();
+        let form: std::collections::HashMap<String, String> =
+            reqwest::Url::parse(&format!("http://x/?{body}"))
+                .unwrap()
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+        assert_eq!(form.len(), 6);
+        assert_eq!(form["subject_token"], "the-vrc");
+        let jwt = &form["actor_token"];
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            String::from_utf8(URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap(),
+            format!(r#"{{"alg":"QC1-Ed25519-MLDSA65","typ":"JWT","kid":"{kid}"}}"#)
+        );
+        let c: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(c["iss"], "agent:abc");
+        assert_eq!(c["sub"], "agent:abc");
+        assert_eq!(c["aud"], format!("{}/oauth/token", s.uri()));
+        assert_eq!(c["exp"].as_u64().unwrap() - c["iat"].as_u64().unwrap(), 120);
+        assert!(uuid::Uuid::parse_str(c["jti"].as_str().unwrap()).is_ok());
+        let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(sig.len(), crate::cloud::hybrid::SIGNATURE_LEN);
+        let input = format!("{}.{}", parts[0], parts[1]);
+        assert!(crate::cloud::hybrid::tests::verify(
+            &public,
+            input.as_bytes(),
+            &sig
+        ));
+        assert!(
+            jwt.len() < 8192,
+            "under the exchange's limit: {}",
+            jwt.len()
+        );
     }
 
     #[tokio::test]

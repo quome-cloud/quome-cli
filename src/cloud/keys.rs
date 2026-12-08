@@ -1,3 +1,4 @@
+use super::hybrid::HybridKey;
 use super::state::write_private;
 use crate::errors::QuomeError;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -10,6 +11,9 @@ pub const KEYCHAIN_SERVICE: &str = "cloud.quome.agent";
 
 pub struct AgentKey {
     key: SigningKey,
+    /// The opt-in hybrid key (`connect --hybrid-key`). When present the agent signs its actor
+    /// assertions with it only; the Ed25519 key stays the agent's identity.
+    hybrid: Option<HybridKey>,
 }
 
 /// Where the private key and VRC live. Injected so tests never touch the
@@ -129,13 +133,28 @@ impl AgentKey {
     pub fn generate() -> AgentKey {
         AgentKey {
             key: SigningKey::generate(&mut rand_core::OsRng),
+            hybrid: None,
         }
+    }
+
+    /// An Ed25519 key and, beside it, a fresh hybrid key (`connect --hybrid-key`).
+    pub fn generate_hybrid() -> Result<AgentKey, QuomeError> {
+        Ok(AgentKey {
+            key: SigningKey::generate(&mut rand_core::OsRng),
+            hybrid: Some(HybridKey::generate()?),
+        })
     }
 
     pub fn from_seed(seed: [u8; 32]) -> AgentKey {
         AgentKey {
             key: SigningKey::from_bytes(&seed),
+            hybrid: None,
         }
+    }
+
+    /// The hybrid key, when the agent was connected with one.
+    pub fn hybrid(&self) -> Option<&HybridKey> {
+        self.hybrid.as_ref()
     }
 
     /// Public key `x`, base64url without padding (43 chars).
@@ -154,10 +173,14 @@ impl AgentKey {
     }
 
     pub fn store_in(&self, s: &dyn KeyStore, profile: &str, vrc: &str) -> Result<(), QuomeError> {
-        let blob = serde_json::json!({
+        let mut blob = serde_json::json!({
             "seed": URL_SAFE_NO_PAD.encode(self.key.to_bytes()),
             "vrc": vrc,
         });
+        // Only with a hybrid key: without one the stored blob is exactly what it always was.
+        if let Some(h) = &self.hybrid {
+            blob["hybrid_seed"] = serde_json::Value::String(h.seed_b64().to_string());
+        }
         s.put(profile, &blob.to_string())
     }
 
@@ -169,7 +192,20 @@ impl AgentKey {
             .map_err(|_| bad())?;
         let seed: [u8; 32] = seed.try_into().map_err(|_| bad())?;
         let vrc = v["vrc"].as_str().ok_or_else(bad)?.to_string();
-        Ok((AgentKey::from_seed(seed), vrc))
+        let mut key = AgentKey::from_seed(seed);
+        // Present means required: a damaged hybrid seed is a corrupt key, never a quiet
+        // fallback to Ed25519 (which the sign-in service refuses for this agent anyway).
+        if let Some(h) = v.get("hybrid_seed") {
+            let raw = zeroize::Zeroizing::new(
+                URL_SAFE_NO_PAD
+                    .decode(h.as_str().ok_or_else(bad)?)
+                    .map_err(|_| bad())?,
+            );
+            let seed: &[u8; super::hybrid::SEED_LEN] =
+                raw.as_slice().try_into().map_err(|_| bad())?;
+            key.hybrid = Some(HybridKey::from_seed(seed));
+        }
+        Ok((key, vrc))
     }
 
     /// Store via the platform backend (Keychain / Linux file).
@@ -265,6 +301,64 @@ mod tests {
             assert_eq!(m & 0o777, 0o600);
         }
         assert!(AgentKey::load_from(&store, "other").is_err());
+    }
+
+    #[test]
+    fn without_a_hybrid_key_the_stored_blob_is_exactly_as_before() {
+        let home = tempfile::tempdir().unwrap();
+        let store = FileStore {
+            dir: home.path().to_path_buf(),
+        };
+        let k = rfc_key();
+        assert!(k.hybrid().is_none());
+        k.store_in(&store, "work", "V").unwrap();
+        assert_eq!(
+            store.get("work").unwrap(),
+            format!(r#"{{"seed":"{D}","vrc":"V"}}"#)
+        );
+        let (k2, _) = AgentKey::load_from(&store, "work").unwrap();
+        assert!(k2.hybrid().is_none());
+    }
+
+    #[test]
+    fn a_hybrid_key_is_stored_beside_the_ed25519_seed_in_the_same_place() {
+        let home = tempfile::tempdir().unwrap();
+        let store = FileStore {
+            dir: home.path().join(".quome"),
+        };
+        let k = AgentKey::generate_hybrid().unwrap();
+        let kid = k.hybrid().unwrap().kid();
+        k.store_in(&store, "work", "vrc-token").unwrap();
+        let blob: serde_json::Value = serde_json::from_str(&store.get("work").unwrap()).unwrap();
+        let mut keys: Vec<&String> = blob.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["hybrid_seed", "seed", "vrc"]);
+        let (k2, vrc) = AgentKey::load_from(&store, "work").unwrap();
+        assert_eq!(vrc, "vrc-token");
+        assert_eq!(k2.x_b64(), k.x_b64());
+        assert_eq!(k2.hybrid().unwrap().kid(), kid);
+        // The hybrid key's Ed25519 half is never the agent's Ed25519 key.
+        assert_ne!(
+            &k2.hybrid().unwrap().public_key()[..32],
+            &b64(&k.x_b64())[..]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(home.path().join(".quome/cloud-work.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(m & 0o777, 0o600);
+        }
+        // A corrupt hybrid seed is a corrupt key, never a silent fallback to Ed25519 only.
+        store
+            .put(
+                "bad",
+                &format!(r#"{{"seed":"{D}","vrc":"V","hybrid_seed":"short"}}"#),
+            )
+            .unwrap();
+        assert!(AgentKey::load_from(&store, "bad").is_err());
     }
 
     #[test]

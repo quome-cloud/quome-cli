@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod email;
 pub mod gateway;
 pub mod git;
+pub mod hybrid;
 pub mod keys;
 pub mod local_scope;
 pub mod loopback;
