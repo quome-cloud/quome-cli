@@ -314,8 +314,11 @@ fn refusal_text(code: Option<&str>, org: Option<&str>, hybrid: bool) -> String {
     }
 }
 
-/// Before a browser is opened for `--hybrid-key`: the sign-in service must say it accepts
-/// hybrid assertions, or the command stops here with a plain answer.
+/// Before a browser is opened for `--hybrid-key`: a quick, one-sided check. Discovery lists the
+/// algorithms the sign-in service takes for client assertions; if the hybrid one is missing, it
+/// cannot take a post-quantum agent key either, and the command stops here. If it is listed,
+/// that proves nothing about agent keys (discovery has no signal for them): the real gate is
+/// the `hybrid_kid` the approval must hand back.
 async fn require_hybrid_support(issuer: &str) -> Result<()> {
     let http = reqwest::Client::builder()
         .https_only(!crate::url_policy::is_loopback_http(issuer))
@@ -345,7 +348,9 @@ async fn require_hybrid_support(issuer: &str) -> Result<()> {
         Ok(())
     } else {
         Err(QuomeError::Usage(format!(
-            "This sign-in service does not accept post-quantum agent keys yet. {WITHOUT_HYBRID}"
+            "This sign-in service does not offer post-quantum keys at all (its discovery does \
+             not list {}). {WITHOUT_HYBRID}",
+            crate::cloud::hybrid::ALG
         )))
     }
 }
@@ -519,6 +524,10 @@ pub async fn run(opts: Options, deps: &Deps<'_>) -> Result<Outcome> {
     // never a browser page that cannot register the key.
     if opts.hybrid {
         require_hybrid_support(&issuer).await?;
+        (deps.say)(
+            "The sign-in service offers post-quantum keys; whether it registers this agent's \
+             post-quantum key is checked after you approve.",
+        );
     }
     let key = if opts.hybrid {
         AgentKey::generate_hybrid()?
@@ -571,15 +580,22 @@ pub async fn run(opts: Options, deps: &Deps<'_>) -> Result<Outcome> {
     // it is gone when the process ends.
     if let Some(want) = &hybrid_kid {
         if cb.hybrid_kid.as_deref() != Some(want.as_str()) {
+            // Named by what is unique to it: display names repeat ("Claude Code on <host>"),
+            // and the working agent from an earlier connect very likely has the same one.
             return Err(QuomeError::Usage(format!(
                 "The approval did not register this agent's post-quantum key{}. Nothing was \
-                 saved and any earlier connection is unchanged. Revoke the agent named \"{name}\" \
-                 under Agents in the console, then: {WITHOUT_HYBRID}",
+                 saved. This approval created a new agent: {} (delegation {}, key fingerprint \
+                 {}). Revoke that new agent under Agents in the console; its key was never \
+                 saved, so it cannot be used. Any connection you already had is a different \
+                 agent and keeps working: keep it. Then: {WITHOUT_HYBRID}",
                 if cb.hybrid_kid.is_some() {
                     " (it names a different key)"
                 } else {
                     ""
-                }
+                },
+                cb.agent_principal,
+                cb.delegation_id,
+                fingerprint(&jkt),
             )));
         }
     }
@@ -1228,6 +1244,14 @@ mod tests {
         assert_eq!(q["hx"], hk.public_b64());
         let said = h.said.borrow().join("\n");
         assert!(said.contains("Post-quantum key: SHA256:"), "{said}");
+        // The discovery list is about client assertions: it does not promise agent keys, so
+        // the command says the approval is what decides.
+        assert!(
+            said.contains(
+                "whether it registers this agent's post-quantum key is checked after you approve"
+            ),
+            "{said}"
+        );
         // The exchange carried a hybrid actor assertion under the hybrid kid.
         let reqs = s.received_requests().await.unwrap();
         let tok = reqs
@@ -1268,10 +1292,12 @@ mod tests {
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10));
         let msg = err.to_string();
+        // Absence of the algorithm is a sure no; its presence is no proof of agent support.
         assert!(
-            msg.contains("does not accept post-quantum agent keys"),
+            msg.contains("does not offer post-quantum keys at all"),
             "{msg}"
         );
+        assert!(!msg.contains("agent keys yet"), "{msg}");
         assert!(msg.contains("without --hybrid-key"), "{msg}");
         assert!(h.opened.borrow().is_empty());
         assert!(!h.home.path().join(".quome/cloud.json").exists());
@@ -1304,9 +1330,11 @@ mod tests {
             let store = FileStore {
                 dir: h.home.path().join(".quome"),
             };
-            let say = |_: &str| {};
+            let said = RefCell::new(Vec::<String>::new());
+            let say = |s: &str| said.borrow_mut().push(s.to_string());
+            // Same display name as the working agent ("Claude Code on mac"); another principal.
             let open = |u: &str| {
-                page_with(u, "del-new", h.log.clone(), hk);
+                page_with(u, "del-new", h.log.clone(), hk, "agent:acme/new-2");
                 Ok(())
             };
             let deps = Deps {
@@ -1326,8 +1354,22 @@ mod tests {
             let err = run(hybrid_opts(&s, "work"), &deps).await.unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains("post-quantum key"), "{msg}");
-            assert!(msg.contains("Revoke the agent named"), "{msg}");
             assert!(msg.contains("without --hybrid-key"), "{msg}");
+            // The leftover is named unambiguously: the new agent's principal, its delegation and
+            // the key fingerprint printed earlier; never the working agent's.
+            let fp = said
+                .borrow()
+                .iter()
+                .find_map(|l| l.strip_prefix("Key fingerprint: ").map(str::to_string))
+                .unwrap();
+            assert!(msg.contains("agent:acme/new-2"), "{msg}");
+            assert!(msg.contains("del-new"), "{msg}");
+            assert!(msg.contains(&fp), "{msg}");
+            assert!(msg.contains("new agent"), "{msg}");
+            assert!(msg.contains("keep"), "{msg}");
+            assert!(!msg.contains("agent-principal"), "{msg}");
+            assert!(!msg.contains("del-old"), "{msg}");
+            assert!(!msg.contains("Revoke the agent named"), "{msg}");
             assert_eq!(
                 (
                     std::fs::read(&state_path).unwrap(),
@@ -1533,10 +1575,11 @@ mod tests {
 
     /// The "browser": checks the loopback's refusals, then delivers the delegation.
     fn page(url: &str, delegation: &str, log: PageLog) {
-        page_with(url, delegation, log, Hk::Echo)
+        page_with(url, delegation, log, Hk::Echo, "agent-principal")
     }
 
-    fn page_with(url: &str, delegation: &str, log: PageLog, hk: Hk) {
+    fn page_with(url: &str, delegation: &str, log: PageLog, hk: Hk, principal: &str) {
+        let principal = principal.to_string();
         let parsed = reqwest::Url::parse(url).unwrap();
         let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
         let cb = format!("http://127.0.0.1:{}/callback", q["port"]);
@@ -1566,7 +1609,7 @@ mod tests {
                 .unwrap()
                 .push(format!("wrong {}", r.status().as_u16()));
             let mut ok = serde_json::json!({"state":state,"vrc":"VRC-1","delegation_id":delegation,
-                "agent_principal":"agent-principal","expires_at":"2027-01-02T03:04:05Z"});
+                "agent_principal":principal,"expires_at":"2027-01-02T03:04:05Z"});
             if let Some(k) = hybrid_kid {
                 ok["hybrid_kid"] = serde_json::Value::String(k);
             }
