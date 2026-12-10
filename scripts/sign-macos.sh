@@ -89,9 +89,35 @@ if echo "$info" | grep -q 'Signature=adhoc'; then echo "still ad-hoc signed" >&2
 NOTARY_WAIT="${NOTARY_WAIT:-10m}"
 notary=(--key "$tmp/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
 ditto -c -k --keepParent "$bin" "$tmp/quome.zip"
+# Both streams are kept: when the wait runs out, notarytool writes its answer (the submission's
+# id and "Timeout of N second(s) was reached") to stderr and nothing to stdout. Reading stdout
+# alone lost the id, and a submission Apple was still working on failed the release.
 xcrun notarytool submit "$tmp/quome.zip" "${notary[@]}" \
-  --wait --timeout "$NOTARY_WAIT" --output-format json >"$tmp/notary.json" || true
-field() { /usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$tmp/notary.json" "$1" 2>/dev/null || true; }
+  --wait --timeout "$NOTARY_WAIT" --output-format json >"$tmp/notary.json" 2>"$tmp/notary.err" || true
+cat "$tmp/notary.err" >&2
+# A field of notarytool's answer: from the JSON objects on either stream, the last one that has it.
+field() {
+  /usr/bin/python3 - "$1" "$tmp/notary.json" "$tmp/notary.err" <<'PY' 2>/dev/null || true
+import json, sys
+want, found = sys.argv[1], ""
+for path in sys.argv[2:]:
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        continue
+    for chunk in [text] + text.splitlines():
+        chunk = chunk.strip()
+        if not chunk.startswith("{"):
+            continue
+        try:
+            doc = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get(want), str) and doc[want]:
+            found = doc[want]
+print(found)
+PY
+}
 status="$(field status)"; id="$(field id)"; message="$(field message)"
 echo "notarization: ${status:-no status} ${id} ${message}"
 if [ "$status" = "Accepted" ]; then
