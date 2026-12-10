@@ -859,7 +859,8 @@ async fn execute_connect(a: ConnectArgs) -> Result<()> {
                 "server": c.config.server.name(),
                 "url": c.config.url,
                 "max_concurrency": c.config.max_concurrency,
-                "next": "quome models serve --install",
+                "next": "quome models serve",
+                "next_at_login": "quome models serve --install",
             }))?
         );
     } else {
@@ -870,7 +871,10 @@ async fn execute_connect(a: ConnectArgs) -> Result<()> {
             c.config.server.name(),
             c.config.url
         );
-        println!("Next: `quome models serve --install`");
+        println!("Next: `quome models serve` (serves until you stop it).");
+        println!(
+            "To keep serving in the background and at every login: `quome models serve --install`."
+        );
     }
     Ok(())
 }

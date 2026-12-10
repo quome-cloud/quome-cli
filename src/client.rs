@@ -78,7 +78,11 @@ impl QuomeClient {
                     extract_detail(&text).unwrap_or_else(|| "Resource not found".into()),
                 )
             }
-            StatusCode::TOO_MANY_REQUESTS => QuomeError::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS => {
+                let text = response.text().await.unwrap_or_default();
+                crate::errors::quota_refusal(&text)
+                    .map_or(QuomeError::RateLimited, QuomeError::QuotaReached)
+            }
             _ => {
                 let text = response.text().await.unwrap_or_default();
                 QuomeError::ApiError(

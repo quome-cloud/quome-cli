@@ -40,6 +40,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "create_sandbox",
     "list_sandboxes",
     "stop_sandbox",
+    "resume_sandbox",
     "exec",
     "write_file",
     "read_file",
