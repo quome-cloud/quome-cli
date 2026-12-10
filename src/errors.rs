@@ -109,6 +109,11 @@ pub enum QuomeError {
     #[error("Rate limited. Please wait and try again.")]
     RateLimited,
 
+    /// The org is at one of its quotas (429 `quota_exceeded`): the API's own sentence, which
+    /// names the quota and how much is in use. Waiting does not help, so it is never retried.
+    #[error("{0}")]
+    QuotaReached(String),
+
     #[error("Invalid response from server")]
     InvalidResponse,
 
@@ -155,9 +160,19 @@ pub enum QuomeError {
 
 pub type Result<T> = std::result::Result<T, QuomeError>;
 
+/// A 429 answer's quota sentence when its `reason` is `quota_exceeded`; None for a rate limit.
+pub fn quota_refusal(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    if v.get("reason")?.as_str()? != "quota_exceeded" {
+        return None;
+    }
+    let detail = v.get("detail")?.as_str()?.trim();
+    (!detail.is_empty()).then(|| detail.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{connection_lost, reconnect_command};
+    use super::{connection_lost, quota_refusal, reconnect_command, QuomeError};
 
     #[test]
     fn connection_lost_says_why_and_how_to_reconnect() {
@@ -192,5 +207,32 @@ mod tests {
             reconnect_command("https://api.quome.cloud", "work"),
             "quome connect https://api.quome.cloud --profile work"
         );
+    }
+
+    const QUOTA: &str = r#"{"detail":"This organization reached its limit of 4 running CPUs (4 in use). An owner can ask Quome to raise it.","reason":"quota_exceeded","quota":"running_cpus","limit":4,"used":4}"#;
+
+    #[test]
+    fn a_quota_refusal_keeps_the_apis_sentence() {
+        assert_eq!(
+            quota_refusal(QUOTA).as_deref(),
+            Some("This organization reached its limit of 4 running CPUs (4 in use). An owner can ask Quome to raise it.")
+        );
+        let shown = QuomeError::QuotaReached(quota_refusal(QUOTA).unwrap()).to_string();
+        assert!(shown.starts_with("This organization reached its limit of 4 running CPUs"));
+        assert!(!shown.contains("Rate limited"));
+    }
+
+    #[test]
+    fn a_rate_limit_is_not_a_quota_refusal() {
+        for body in [
+            "",
+            "not json",
+            r#"{"detail":"too many requests","reason":"rate_limited"}"#,
+            r#"{"reason":"too_many_tails"}"#,
+            r#"{"reason":"quota_exceeded"}"#,
+            r#"{"reason":"quota_exceeded","detail":"  "}"#,
+        ] {
+            assert_eq!(quota_refusal(body), None, "{body}");
+        }
     }
 }

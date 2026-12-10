@@ -897,7 +897,8 @@ fn map_error(status: u16, text: &str) -> QuomeError {
         } else {
             reason.into()
         }),
-        429 => QuomeError::RateLimited,
+        429 => crate::errors::quota_refusal(text)
+            .map_or(QuomeError::RateLimited, QuomeError::QuotaReached),
         code => {
             let message = v["message"].as_str().unwrap_or("");
             let msg = [detail.as_str(), reason, message]
@@ -906,8 +907,25 @@ fn map_error(status: u16, text: &str) -> QuomeError {
                 .copied()
                 .collect::<Vec<_>>()
                 .join(": ");
+            let msg = format!("{msg}{}", missing_capability(code, reason, &v));
             QuomeError::ApiError(format!("{code} {msg}").trim().to_string())
         }
+    }
+}
+
+/// What a 403 `capability_missing` says is missing, after the message: the capability's name and
+/// the API's hint (an API key's refusal carries both; an agent's carries neither, and adds nothing).
+fn missing_capability(status: u16, reason: &str, v: &serde_json::Value) -> String {
+    if status != 403 || reason != "capability_missing" {
+        return String::new();
+    }
+    let plain = |s: &str| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control);
+    let Some(cap) = v["capability"].as_str().filter(|c| plain(c)) else {
+        return String::new();
+    };
+    match v["hint"].as_str().filter(|h| plain(h)) {
+        Some(hint) => format!(" (needs {cap}. {hint})"),
+        None => format!(" (needs {cap})"),
     }
 }
 
@@ -1285,6 +1303,12 @@ impl CloudApi {
 
     pub async fn stop_sandbox(&self, id: &str) -> Result<Sandbox, QuomeError> {
         let p = self.org_path(&format!("/sandboxes/{}/stop", enc(id)));
+        self.json(Method::POST, &p, |b| b).await
+    }
+
+    /// Start a stopped sandbox again (202: it is `starting`; poll `get_sandbox` for `running`).
+    pub async fn resume_sandbox(&self, id: &str) -> Result<Sandbox, QuomeError> {
+        let p = self.org_path(&format!("/sandboxes/{}/resume", enc(id)));
         self.json(Method::POST, &p, |b| b).await
     }
 
@@ -2893,6 +2917,13 @@ mod tests {
         assert_eq!(api.list_sandboxes().await.unwrap()[0].id, "s1");
         assert_eq!(api.get_sandbox("s1").await.unwrap().status, "running");
         assert_eq!(api.stop_sandbox("s1").await.unwrap().status, "stopping");
+        Mock::given(method("POST"))
+            .and(path(format!("/api/v1/orgs/{ORG}/sandboxes/s1/resume")))
+            .respond_with(ResponseTemplate::new(202).set_body_json(sb("starting")))
+            .expect(1)
+            .mount(&s)
+            .await;
+        assert_eq!(api.resume_sandbox("s1").await.unwrap().status, "starting");
     }
 
     async fn put_count(s: &MockServer) -> Vec<wiremock::Request> {
@@ -3442,6 +3473,53 @@ mod tests {
         }
         let reqs = s.received_requests().await.unwrap();
         assert!(!reqs.iter().any(|r| r.url.path().ends_with("/wait")));
+    }
+
+    #[test]
+    fn a_429_quota_refusal_is_the_apis_sentence_and_not_a_rate_limit() {
+        let quota = r#"{"detail":"This organization reached its limit of 20 GB of disk (20 in use). An owner can ask Quome to raise it.","reason":"quota_exceeded","quota":"disk_gb"}"#;
+        let e = map_error(429, quota);
+        assert!(matches!(e, QuomeError::QuotaReached(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "This organization reached its limit of 20 GB of disk (20 in use). An owner can ask Quome to raise it."
+        );
+        assert!(!wait_busy(&e), "a quota refusal is not retried");
+        let limited = map_error(
+            429,
+            r#"{"detail":"too many requests","reason":"rate_limited"}"#,
+        );
+        assert!(matches!(limited, QuomeError::RateLimited));
+        assert!(matches!(
+            map_error_with_reason(429, quota),
+            QuomeError::QuotaReached(_)
+        ));
+    }
+
+    #[test]
+    fn a_403_capability_missing_names_the_capability_and_the_hint() {
+        let key = r#"{"detail":"forbidden","reason":"capability_missing","capability":"sandboxes_operate","area":"sandboxes","level":"operate","hint":"An org admin can change this key's access in Settings → API keys."}"#;
+        assert_eq!(
+            map_error(403, key).to_string(),
+            "API error: 403 forbidden: capability_missing (needs sandboxes_operate. An org admin can change this key's access in Settings → API keys.)"
+        );
+        // An agent's refusal names nothing, and other refusals are left alone.
+        let bare = r#"{"detail":"forbidden","reason":"capability_missing"}"#;
+        assert_eq!(
+            map_error(403, bare).to_string(),
+            "API error: 403 forbidden: capability_missing"
+        );
+        let other = r#"{"detail":"forbidden","reason":"role_required","capability":"x"}"#;
+        assert_eq!(
+            map_error(403, other).to_string(),
+            "API error: 403 forbidden: role_required"
+        );
+        let odd =
+            "{\"detail\":\"forbidden\",\"reason\":\"capability_missing\",\"capability\":\"a\\nb\"}";
+        assert_eq!(
+            map_error(403, odd).to_string(),
+            "API error: 403 forbidden: capability_missing"
+        );
     }
 
     #[tokio::test]

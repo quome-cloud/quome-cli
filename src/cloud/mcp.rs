@@ -1962,8 +1962,26 @@ pub struct AuthOutboxArgs {
     recipient: Option<String>,
     /// At most this many messages (list).
     limit: Option<u32>,
-    /// The message id (read).
-    id: Option<String>,
+    /// The message id (read): the number `list` gives.
+    id: Option<OutboxId>,
+}
+
+/// An outbox message id as an agent may send it: the number, or the number in a string.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum OutboxId {
+    Number(i64),
+    Text(String),
+}
+
+impl OutboxId {
+    /// The id as the sign-in service takes it (an integer); None when it is not a number.
+    fn number(&self) -> Option<i64> {
+        match self {
+            OutboxId::Number(n) => Some(*n),
+            OutboxId::Text(t) => t.trim().parse().ok(),
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema, Clone, Copy)]
@@ -3169,6 +3187,53 @@ impl QuomeMcp {
         }
     }
 
+    /// After a stop or a resume was accepted: poll until the sandbox is `want` ("stopped" or
+    /// "running"). A sandbox that ends anywhere else is an error with its reason; one still on
+    /// its way at the deadline is returned as it is, with a note to look again.
+    async fn sandbox_settle(
+        &self,
+        mut cur: Sandbox,
+        want: &str,
+        progress: &Progress,
+    ) -> Result<serde_json::Value, String> {
+        let deadline = Instant::now() + self.timing.sandbox_wait;
+        loop {
+            let moving = matches!(
+                cur.status.as_str(),
+                "stopping" | "starting" | "provisioning"
+            );
+            if cur.status == want {
+                return Ok(sandbox_json(&cur));
+            }
+            if !moving {
+                return Err(format!(
+                    "Sandbox {} is {}{}",
+                    cur.name,
+                    cur.status,
+                    cur.failure_reason
+                        .as_deref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default()
+                ));
+            }
+            if Instant::now() >= deadline {
+                let mut out = sandbox_json(&cur);
+                out["note"] = format!(
+                    "Still {} after {} seconds; check list_sandboxes before using it.",
+                    cur.status,
+                    self.timing.sandbox_wait.as_secs()
+                )
+                .into();
+                return Ok(out);
+            }
+            progress
+                .note(format!("Sandbox {} is {}", cur.name, cur.status))
+                .await;
+            tokio::time::sleep(self.timing.poll).await;
+            cur = call!(self, |api| api.get_sandbox(&cur.id))?;
+        }
+    }
+
     /// A running sandbox's result. One created from a repo also carries the
     /// clone's state, polled while it is pending for up to `CLONE_WAIT`; a
     /// failed or unfinished clone is reported, never an error.
@@ -3742,7 +3807,9 @@ impl QuomeMcp {
                     .await
             }
             AuthOutboxAction::Read => {
-                let id = needs(a.id, "id", "read")?;
+                let id = needs(a.id, "id", "read")?.number().ok_or_else(|| {
+                    "id must be a message's number, as `list` gives it.".to_string()
+                })?;
                 self.auth_call("sandbox", Scope::Read, "outbox_read", json!({"id": id}))
                     .await
             }
@@ -4012,11 +4079,40 @@ impl QuomeMcp {
         json(&call!(self, |api| api.list_sandboxes())?)
     }
 
-    #[tool(description = "Stop a sandbox (by name or id).")]
-    async fn stop_sandbox(&self, Parameters(a): Parameters<SandboxArgs>) -> Result<String, String> {
-        let id = self.sandbox_id(&a.sandbox).await?;
-        let sb = call!(self, |api| api.stop_sandbox(&id))?;
-        json(&sandbox_json(&sb))
+    #[tool(
+        description = "Stop a sandbox (by name or id) and wait until it has stopped. Its /workspace is kept; resume_sandbox starts it again."
+    )]
+    async fn stop_sandbox(
+        &self,
+        Parameters(a): Parameters<SandboxArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, String> {
+        let progress = Progress::new(ctx);
+        progress
+            .run(async {
+                let id = self.sandbox_id(&a.sandbox).await?;
+                let sb = call!(self, |api| api.stop_sandbox(&id))?;
+                json(&self.sandbox_settle(sb, "stopped", &progress).await?)
+            })
+            .await
+    }
+
+    #[tool(
+        description = "Start a stopped sandbox again (by name or id) and wait until it is running. Its /workspace is as it was left; processes are not restarted."
+    )]
+    async fn resume_sandbox(
+        &self,
+        Parameters(a): Parameters<SandboxArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, String> {
+        let progress = Progress::new(ctx);
+        progress
+            .run(async {
+                let id = self.sandbox_id(&a.sandbox).await?;
+                let sb = call!(self, |api| api.resume_sandbox(&id))?;
+                json(&self.sandbox_settle(sb, "running", &progress).await?)
+            })
+            .await
     }
 
     #[tool(
@@ -5700,6 +5796,7 @@ mod tests {
             "create_sandbox",
             "list_sandboxes",
             "stop_sandbox",
+            "resume_sandbox",
             "exec",
             "write_file",
             "read_file",
@@ -7502,6 +7599,110 @@ mod tests {
             assert!(err, "{reason}");
             assert!(text.contains(want), "{reason}: {text}");
         }
+    }
+
+    const SBX: &str = "22222222-2222-2222-2222-222222222222";
+    fn sbx(status: &str) -> Value {
+        json!({"id": SBX, "name": "mine", "status": status, "runtime": "claude", "memory_gb": 4.0})
+    }
+    /// POST `/sandboxes/SBX/<action>` answers `first`; GET answers `first` once, then `then`.
+    async fn mount_sandbox_change(s: &MockServer, action: &str, first: &str, then: Value) {
+        Mock::given(method("POST"))
+            .and(path(api_path(&format!("/sandboxes/{SBX}/{action}"))))
+            .respond_with(ResponseTemplate::new(202).set_body_json(sbx(first)))
+            .expect(1)
+            .mount(s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(api_path(&format!("/sandboxes/{SBX}"))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sbx(first)))
+            .up_to_n_times(1)
+            .mount(s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(api_path(&format!("/sandboxes/{SBX}"))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(then))
+            .mount(s)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stop_sandbox_waits_until_it_has_stopped() {
+        let (s, mut c) = start().await;
+        mount_sandbox_change(&s, "stop", "stopping", sbx("stopped")).await;
+        let (err, text) = c.call("stop_sandbox", json!({"sandbox": SBX})).await;
+        assert!(!err, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["status"], "stopped", "{v}");
+        assert!(v.get("note").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn resume_sandbox_starts_it_and_waits_until_it_runs() {
+        let (s, mut c) = start().await;
+        mount_sandbox_change(&s, "resume", "starting", sbx("running")).await;
+        let (err, text) = c.call("resume_sandbox", json!({"sandbox": SBX})).await;
+        assert!(!err, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["status"],
+            "running"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_sandbox_says_why_a_start_failed_and_passes_a_quota_refusal_through() {
+        let (s, mut c) = start().await;
+        let mut failed = sbx("failed");
+        failed["failure_reason"] = json!("no host has room");
+        mount_sandbox_change(&s, "resume", "starting", failed).await;
+        let (err, text) = c.call("resume_sandbox", json!({"sandbox": SBX})).await;
+        assert!(err);
+        assert!(
+            text.contains("Sandbox mine is failed: no host has room"),
+            "{text}"
+        );
+
+        let (s, mut c) = start().await;
+        Mock::given(method("POST"))
+            .and(path(api_path(&format!("/sandboxes/{SBX}/resume"))))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "detail": "This organization reached its limit of 4 running CPUs (4 in use). An owner can ask Quome to raise it.",
+                "reason": "quota_exceeded", "quota": "running_cpus", "limit": 4, "used": 4,
+            })))
+            .mount(&s)
+            .await;
+        let (err, text) = c.call("resume_sandbox", json!({"sandbox": SBX})).await;
+        assert!(err);
+        assert!(
+            text.contains("reached its limit of 4 running CPUs (4 in use)"),
+            "{text}"
+        );
+        assert!(!text.contains("Rate limited"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn stop_sandbox_still_stopping_at_the_deadline_says_to_look_again() {
+        let (s, mut c) = start_with(Timing {
+            poll: Duration::from_millis(5),
+            sandbox_wait: Duration::from_millis(30),
+            build_wait: Duration::from_secs(5),
+            email_backoff: Duration::from_millis(5),
+            log_wait: Duration::from_millis(200),
+            log_retry: Duration::from_millis(5),
+        })
+        .await;
+        mount_sandbox_change(&s, "stop", "stopping", sbx("stopping")).await;
+        let (err, text) = c.call("stop_sandbox", json!({"sandbox": SBX})).await;
+        assert!(!err, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["status"], "stopping");
+        assert!(
+            v["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("Still stopping after"),
+            "{v}"
+        );
     }
 
     /// `app_status` for app1 whose service reads `status` and whose latest deploy is `deploy`.
@@ -10421,22 +10622,26 @@ mod tests {
     async fn auth_outbox_read_passes_id() {
         let (s, mut c) = start().await;
         mount_auth_broker_scope(&s, "sandbox", json!(["auth_read"])).await;
-        mount_instance_tool(
-            &s,
-            "sandbox",
-            "outbox_read",
-            json!({"id": "m1", "body": "hi"}),
-        )
-        .await;
+        mount_instance_tool(&s, "sandbox", "outbox_read", json!({"id": 1, "body": "hi"})).await;
         mount_instance_tool(&s, "sandbox", "outbox_list", json!({"messages": []})).await;
         let (err, text) = c
-            .call("auth_outbox", json!({"action": "read", "id": "m1"}))
+            .call("auth_outbox", json!({"action": "read", "id": "1"}))
             .await;
         assert!(!err, "{text}");
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap(),
-            json!({"id": "m1", "body": "hi"})
+            json!({"id": 1, "body": "hi"})
         );
+        // The number itself is taken too; a word is refused here, before the sign-in service.
+        let (err, text) = c
+            .call("auth_outbox", json!({"action": "read", "id": 7}))
+            .await;
+        assert!(!err, "{text}");
+        let (err, text) = c
+            .call("auth_outbox", json!({"action": "read", "id": "m1"}))
+            .await;
+        assert!(err);
+        assert!(text.contains("id must be a message's number"), "{text}");
         let (err, text) = c
             .call(
                 "auth_outbox",
@@ -10448,7 +10653,10 @@ mod tests {
         assert!(err);
         assert!(text.contains("`read` needs `id`"), "{text}");
         let reqs = s.received_requests().await.unwrap();
-        assert_eq!(rpc_args(&reqs, "outbox_read"), vec![json!({"id": "m1"})]);
+        assert_eq!(
+            rpc_args(&reqs, "outbox_read"),
+            vec![json!({"id": 1}), json!({"id": 7})]
+        );
         assert_eq!(
             rpc_args(&reqs, "outbox_list"),
             vec![json!({"recipient": "a@apps.example", "limit": 5})]
