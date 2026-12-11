@@ -1,0 +1,156 @@
+{
+  "version": 2,
+  "description": "Test vectors for models tunnel protocol 2. Protocol 2 is protocol 1 (models-tunnel-v1.json, unchanged and still binding) plus two things: the hello may carry \"protocol\", and a machine that negotiated 2 lets POST /v1/embeddings through. Both ends commit this file byte-for-byte.",
+  "hello": {
+    "field": "protocol",
+    "rule": "The negotiated protocol is 2 only when the hello's protocol is exactly the string \"2\". Absent, null, any other string, or any value that is not a string (a number, an array, an object, a boolean) is 1. A protocol of any type never makes the hello malformed; the gateway logs a warning for one that is not a string or null.",
+    "cases": [
+      {
+        "name": "hello_v2",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":\"2\",\"advert\":{\"server\":\"ollama\",\"models\":[{\"id\":\"qwen3:32b\",\"context_length\":40960},{\"id\":\"nomic-embed-text\"}],\"memory_total_bytes\":274877906944,\"memory_free_bytes\":206158430208,\"accelerator\":\"apple-m3-ultra\",\"max_concurrency\":4,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "2"
+      },
+      {
+        "name": "hello_without_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.3.0\",\"advert\":{\"server\":\"ollama\",\"models\":[{\"id\":\"qwen3:32b\",\"context_length\":40960},{\"id\":\"llama3.2:3b\"}],\"memory_total_bytes\":274877906944,\"memory_free_bytes\":206158430208,\"accelerator\":\"apple-m3-ultra\",\"max_concurrency\":4,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_protocol_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":\"1\",\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_unknown_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.9.0\",\"protocol\":\"3\",\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_empty_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":\"\",\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_padded_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":\" 2\",\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_null_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":null,\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": false,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_number_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":2,\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_array_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":[\"2\",\"3\"],\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_object_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":{\"max\":\"2\"},\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      },
+      {
+        "name": "hello_boolean_protocol_is_1",
+        "line": "{\"type\":\"hello\",\"agent_version\":\"0.4.0\",\"protocol\":true,\"advert\":{\"server\":\"ollama\",\"models\":[],\"memory_total_bytes\":1,\"memory_free_bytes\":1,\"accelerator\":\"cpu\",\"max_concurrency\":1,\"healthy\":true,\"pool\":null}}",
+        "roundtrip": true,
+        "negotiated": "1"
+      }
+    ]
+  },
+  "allowed_paths": {
+    "1": [
+      [
+        "POST",
+        "/v1/chat/completions"
+      ],
+      [
+        "POST",
+        "/v1/responses"
+      ],
+      [
+        "GET",
+        "/v1/models"
+      ]
+    ],
+    "2": [
+      [
+        "POST",
+        "/v1/chat/completions"
+      ],
+      [
+        "POST",
+        "/v1/responses"
+      ],
+      [
+        "GET",
+        "/v1/models"
+      ],
+      [
+        "POST",
+        "/v1/embeddings"
+      ]
+    ]
+  },
+  "refused_paths": {
+    "1": [
+      [
+        "POST",
+        "/v1/embeddings"
+      ]
+    ],
+    "2": [
+      [
+        "GET",
+        "/v1/embeddings"
+      ],
+      [
+        "PUT",
+        "/v1/embeddings"
+      ],
+      [
+        "POST",
+        "/v1/embeddings/"
+      ],
+      [
+        "POST",
+        "/v1/embeddings/../models"
+      ],
+      [
+        "POST",
+        "/api/embed"
+      ],
+      [
+        "POST",
+        "/api/embeddings"
+      ],
+      [
+        "GET",
+        "/api/tags"
+      ],
+      [
+        "POST",
+        "/api/generate"
+      ],
+      [
+        "DELETE",
+        "/v1/models"
+      ]
+    ]
+  }
+}
