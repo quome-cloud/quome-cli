@@ -98,7 +98,7 @@ Options:
 
 ## `quome models serve`
 
-Opens one outbound tunnel to the gateway and answers the requests it sends to your local server. It runs in the foreground; transient failures back off and retry inside the process. Prompts, completions and tokens are never logged: log lines carry a request id, the path, the status and the time taken.
+Opens one outbound tunnel to the gateway and answers the requests it sends to your local server. It forwards exactly `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` and `POST /v1/embeddings`; any other method or path is refused without reaching your local server. It runs in the foreground; transient failures back off and retry inside the process. Prompts, completions, embedding inputs and vectors, and tokens are never logged: log lines carry a request id, the path, the status and the time taken.
 
 `--install` writes a background service and starts it; `--uninstall` stops and removes it. `--install` refuses when this machine is not connected, and never starts a second foreground `serve`.
 

@@ -33,7 +33,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompat
 use super::config::MAX_CONCURRENCY;
 use super::log;
 use super::protocol::RequestTokenVerifier;
-use super::protocol::{decode_line, encode_line, Advert, ControlMsg, GatewayKey};
+use super::protocol::{decode_line, encode_line, Advert, ControlMsg, GatewayKey, Protocol};
 use super::proxy::{serve_stream, ProxyState};
 use crate::cloud::api::ModelsToken;
 use crate::errors::QuomeError;
@@ -471,6 +471,7 @@ async fn connection(
     let mut lines = BufReader::new(rd).lines();
     let hello = ControlMsg::Hello {
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol: Some(Protocol::SPOKEN.wire().into()),
         advert: first,
     };
     let hello_advert = match &hello {
@@ -1166,11 +1167,17 @@ mod tests {
         let mut c = gw.next().await;
         assert_eq!(c.bearer.as_deref(), Some("Bearer t1"));
         let (mut lines, mut w) = c.control().await;
-        let (_, hello) = bounded("hello", next_msg(&mut lines)).await;
+        let (raw, hello) = bounded("hello", next_msg(&mut lines)).await;
+        let order = format!(
+            r#"{{"type":"hello","agent_version":"{}","protocol":"2","advert":{{"#,
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(raw.starts_with(&order), "{raw}");
         assert_eq!(
             hello,
             ControlMsg::Hello {
                 agent_version: env!("CARGO_PKG_VERSION").into(),
+                protocol: Some("2".into()),
                 advert: fake_advert(),
             }
         );
@@ -1187,6 +1194,21 @@ mod tests {
         let seen = local.received_requests().await.unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].body, CHAT);
+
+        // Protocol 2: embeddings go through the tunnel too.
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"object":"list"}"#))
+            .mount(&local)
+            .await;
+        let (status, body) = bounded(
+            "the embeddings request",
+            request(&c.mux(), "POST", "/v1/embeddings", Some(good("r-2"))),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, br#"{"object":"list"}"#);
+        assert_eq!(local.received_requests().await.unwrap().len(), 2);
 
         f.stop.send(true).unwrap();
         assert_eq!(bounded("stop", running).await.unwrap(), Stop::Shutdown);

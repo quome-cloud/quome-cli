@@ -1,7 +1,8 @@
 //! Wire types of the models tunnel: control-stream JSON lines between this
 //! machine agent and the platform's gateway, the advert, and the per-request
-//! token verifier. Checked against `tests/vectors/models-tunnel-v1.json`,
-//! which both ends commit byte-for-byte.
+//! token verifier. Checked against `tests/vectors/models-tunnel-v1.json` and
+//! `tests/vectors/models-tunnel-v2.json`, which both ends commit
+//! byte-for-byte.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -85,10 +86,39 @@ pub struct Advert {
     pub pool: Option<Pool>,
 }
 
+/// A tunnel protocol version. Protocol 2 is protocol 1 plus `POST
+/// /v1/embeddings`; everything else is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Never spoken by this agent; kept so protocol 1's rules stay named and
+    /// tested against their own vectors.
+    #[cfg_attr(not(test), allow(dead_code))]
+    V1,
+    V2,
+}
+
+impl Protocol {
+    /// The version this agent offers in its hello and serves by. The gateway
+    /// negotiates 2 for exactly the string `"2"` and never sends a protocol-2
+    /// request to an agent that did not offer it.
+    pub const SPOKEN: Protocol = Protocol::V2;
+
+    /// The hello's `protocol` string.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Protocol::V1 => "1",
+            Protocol::V2 => "2",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub enum ControlMsg {
     Hello {
         agent_version: String,
+        /// The protocol the sender offers: absent means 1. Kept as raw JSON
+        /// so a hello re-encodes exactly as it was received.
+        protocol: Option<Value>,
         advert: Advert,
     },
     Advert {
@@ -110,10 +140,12 @@ impl fmt::Debug for ControlMsg {
         match self {
             ControlMsg::Hello {
                 agent_version,
+                protocol,
                 advert,
             } => f
                 .debug_struct("Hello")
                 .field("agent_version", agent_version)
+                .field("protocol", protocol)
                 .field("advert", advert)
                 .finish(),
             ControlMsg::Advert { advert } => {
@@ -141,11 +173,15 @@ impl Serialize for ControlMsg {
         match self {
             ControlMsg::Hello {
                 agent_version,
+                protocol,
                 advert,
             } => {
-                let mut m = s.serialize_map(Some(3))?;
+                let mut m = s.serialize_map(Some(3 + usize::from(protocol.is_some())))?;
                 m.serialize_entry("type", "hello")?;
                 m.serialize_entry("agent_version", agent_version)?;
+                if let Some(p) = protocol {
+                    m.serialize_entry("protocol", p)?;
+                }
                 m.serialize_entry("advert", advert)?;
                 m.end()
             }
@@ -203,6 +239,8 @@ pub fn decode_line(line: &str) -> Result<ControlMsg, ProtocolError> {
     Ok(match ty {
         "hello" => ControlMsg::Hello {
             agent_version: field(&v, "agent_version")?,
+            // Any JSON value is accepted (never malformed); null is absent.
+            protocol: v.get("protocol").filter(|p| !p.is_null()).cloned(),
             advert: field(&v, "advert")?,
         },
         "advert" => ControlMsg::Advert {
@@ -352,13 +390,26 @@ impl RequestTokenVerifier {
     }
 }
 
-/// Exactly the three paths the tunnel serves; the path is compared
-/// byte-for-byte with no normalisation.
-pub fn path_allowed(method: &http::Method, path: &str) -> bool {
+/// The paths the tunnel serves under `protocol`; the method and path are
+/// compared byte-for-byte with no normalisation.
+pub fn path_allowed(protocol: Protocol, method: &http::Method, path: &str) -> bool {
+    match protocol {
+        Protocol::V1 => path_allowed_v1(method, path),
+        Protocol::V2 => path_allowed_v1(method, path) || path_added_v2(method, path),
+    }
+}
+
+/// Protocol 1: exactly these three.
+fn path_allowed_v1(method: &http::Method, path: &str) -> bool {
     matches!(
         (method.as_str(), path),
         ("POST", "/v1/chat/completions") | ("POST", "/v1/responses") | ("GET", "/v1/models")
     )
+}
+
+/// What protocol 2 adds to protocol 1: exactly this one.
+fn path_added_v2(method: &http::Method, path: &str) -> bool {
+    matches!((method.as_str(), path), ("POST", "/v1/embeddings"))
 }
 
 #[cfg(test)]
@@ -461,15 +512,151 @@ mod tests {
         let m = |s: &str| http::Method::from_bytes(s.as_bytes()).unwrap();
         for p in v["allowed_paths"].as_array().unwrap() {
             assert!(path_allowed(
+                Protocol::V1,
                 &m(p[0].as_str().unwrap()),
                 p[1].as_str().unwrap()
             ));
         }
         for p in v["refused_paths"].as_array().unwrap() {
             assert!(!path_allowed(
+                Protocol::V1,
                 &m(p[0].as_str().unwrap()),
                 p[1].as_str().unwrap()
             ));
+        }
+    }
+
+    // ------------------------------------------------------- protocol 2
+
+    const VECTORS_V2: &str = include_str!("../../tests/vectors/models-tunnel-v2.json");
+
+    fn vectors_v2() -> Value {
+        serde_json::from_str(VECTORS_V2).unwrap()
+    }
+
+    #[test]
+    fn vectors_v2_file_is_the_shared_one() {
+        let hex: String = Sha256::digest(VECTORS_V2.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "db695565766c8593c981c4ff60aeaaa1adef095562b14ed11184630f68a5a54c"
+        );
+    }
+
+    /// The gateway's rule, as the vectors state it: 2 only for exactly "2".
+    fn negotiated(protocol: &Option<Value>) -> Protocol {
+        match protocol {
+            Some(Value::String(s)) if s == Protocol::V2.wire() => Protocol::V2,
+            _ => Protocol::V1,
+        }
+    }
+
+    #[test]
+    fn v2_hello_cases() {
+        let v = vectors_v2();
+        assert_eq!(v["hello"]["field"], "protocol");
+        let cases = v["hello"]["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let line = c["line"].as_str().unwrap();
+            let msg = decode_line(line).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let ControlMsg::Hello { protocol, .. } = &msg else {
+                panic!("{name}: not a hello: {msg:?}");
+            };
+            let want = c["negotiated"].as_str().unwrap();
+            assert_eq!(negotiated(protocol).wire(), want, "{name}");
+            if c["roundtrip"].as_bool().unwrap() {
+                assert_eq!(encode_line(&msg), format!("{line}\n"), "{name}");
+            } else {
+                assert_ne!(encode_line(&msg), format!("{line}\n"), "{name}");
+            }
+        }
+    }
+
+    /// The hello this agent sends encodes byte for byte as the v2 vector.
+    #[test]
+    fn spoken_hello_matches_the_v2_vector() {
+        let v = vectors_v2();
+        let case = v["hello"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "hello_v2")
+            .unwrap();
+        let line = case["line"].as_str().unwrap();
+        let ControlMsg::Hello { advert, .. } = decode_line(line).unwrap() else {
+            panic!("not a hello");
+        };
+        let built = ControlMsg::Hello {
+            agent_version: "0.4.0".into(),
+            protocol: Some(Value::from(Protocol::SPOKEN.wire())),
+            advert,
+        };
+        assert_eq!(encode_line(&built), format!("{line}\n"));
+        assert_eq!(Protocol::SPOKEN, Protocol::V2);
+    }
+
+    fn check_paths(v: &Value, key: &str, version: &str, protocol: Protocol, allowed: bool) {
+        let m = |s: &str| http::Method::from_bytes(s.as_bytes()).unwrap();
+        let list = v[key][version].as_array().unwrap();
+        assert!(!list.is_empty(), "{key}.{version}");
+        for p in list {
+            let (method, path) = (p[0].as_str().unwrap(), p[1].as_str().unwrap());
+            assert_eq!(
+                path_allowed(protocol, &m(method), path),
+                allowed,
+                "{key}.{version}: {method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_paths() {
+        let v = vectors_v2();
+        check_paths(&v, "allowed_paths", "1", Protocol::V1, true);
+        check_paths(&v, "refused_paths", "1", Protocol::V1, false);
+        check_paths(&v, "allowed_paths", "2", Protocol::V2, true);
+        check_paths(&v, "refused_paths", "2", Protocol::V2, false);
+    }
+
+    /// Protocol 2 refuses everything protocol 1 refuses except the one path it
+    /// adds, and allows everything protocol 1 allows.
+    #[test]
+    fn v2_is_v1_plus_embeddings_only() {
+        let m = |s: &str| http::Method::from_bytes(s.as_bytes()).unwrap();
+        let v1 = vectors();
+        for p in v1["allowed_paths"].as_array().unwrap() {
+            assert!(path_allowed(
+                Protocol::V2,
+                &m(p[0].as_str().unwrap()),
+                p[1].as_str().unwrap()
+            ));
+        }
+        for p in v1["refused_paths"].as_array().unwrap() {
+            let (method, path) = (p[0].as_str().unwrap(), p[1].as_str().unwrap());
+            let added = (method, path) == ("POST", "/v1/embeddings");
+            assert_eq!(path_allowed(Protocol::V2, &m(method), path), added);
+        }
+        for (method, path) in [
+            ("POST", "/v1/Embeddings"),
+            ("POST", "/v1/embeddings%2F"),
+            ("POST", "/v1/%65mbeddings"),
+            ("POST", "//v1/embeddings"),
+            ("POST", "/v1//embeddings"),
+            ("POST", "/v1/embeddings/x"),
+            ("post", "/v1/embeddings"),
+            ("PATCH", "/v1/embeddings"),
+            ("HEAD", "/v1/embeddings"),
+            ("OPTIONS", "/v1/embeddings"),
+        ] {
+            assert!(
+                !path_allowed(Protocol::V2, &m(method), path),
+                "{method} {path}"
+            );
         }
     }
 

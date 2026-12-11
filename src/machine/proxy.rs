@@ -20,7 +20,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::protocol::{path_allowed, RequestTokenVerifier};
+use super::protocol::{path_allowed, Protocol, RequestTokenVerifier};
 
 /// The largest request body forwarded to the local server.
 pub const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
@@ -183,7 +183,7 @@ async fn handle(req: Request<Incoming>, st: Arc<ProxyState>) -> Response<ProxyBo
         Err(reason) => return line.answer(StatusCode::BAD_GATEWAY, refused(reason)),
     }
 
-    if !path_allowed(&line.method, &line.path) {
+    if !path_allowed(Protocol::SPOKEN, &line.method, &line.path) {
         return line.answer(StatusCode::NOT_FOUND, code("path_not_allowed"));
     }
     if line.method == Method::POST
@@ -652,6 +652,280 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, 404);
         assert!(local.received_requests().await.unwrap().is_empty());
+    }
+
+    // ------------------------------------------------ protocol 2: embeddings
+
+    const VECTORS_V2: &str = include_str!("../../tests/vectors/models-tunnel-v2.json");
+
+    const EMBED: &[u8] = br#"{"model":"nomic-embed-text","input":["first","second"]}"#;
+
+    async fn embeddings_mock(server: &MockServer, body: String) {
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body.into_bytes(), "application/json"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn forwards_embeddings_unchanged() {
+        let local = MockServer::start().await;
+        let answer = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,-0.2]}],"model":"nomic-embed-text"}"#;
+        embeddings_mock(&local, answer.into()).await;
+        // The /v1/responses gate is for that path alone.
+        let st = state(&local.uri(), None, 4, false);
+        let (resp, _conn) = open(
+            st.clone(),
+            req("POST", "/v1/embeddings?x=1", Some(&good("r-1")), EMBED),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, answer.as_bytes());
+        let seen = local.received_requests().await.unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method.as_str(), "POST");
+        assert_eq!(seen[0].url.path(), "/v1/embeddings");
+        assert_eq!(seen[0].url.query(), Some("x=1"));
+        assert_eq!(seen[0].body, EMBED);
+        assert!(seen[0].headers.get("x-quome-request-token").is_none());
+        assert!(seen[0].headers.get("authorization").is_none());
+        assert_eq!(st.slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_large_embeddings_answer_is_passed_back_unmodified() {
+        let local = MockServer::start().await;
+        // About 5 MiB of non-streamed JSON: 128 vectors of 4096 floats.
+        let mut answer = String::from(r#"{"object":"list","data":["#);
+        for i in 0..128u32 {
+            if i > 0 {
+                answer.push(',');
+            }
+            answer.push_str(&format!(
+                r#"{{"object":"embedding","index":{i},"embedding":["#
+            ));
+            for j in 0..4096u32 {
+                if j > 0 {
+                    answer.push(',');
+                }
+                let x = (i * 4096 + j).wrapping_mul(2_654_435_761) % 2_000_001;
+                answer.push_str(&format!("{:.6}", f64::from(x) / 1_000_000.0 - 1.0));
+            }
+            answer.push_str("]}");
+        }
+        answer.push_str(r#"],"model":"nomic-embed-text"}"#);
+        assert!(answer.len() > 4 * 1024 * 1024);
+        embeddings_mock(&local, answer.clone()).await;
+        let st = state(&local.uri(), None, 4, true);
+        let (status, body) = send(
+            st.clone(),
+            req("POST", "/v1/embeddings", Some(&good("r-1")), EMBED),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), answer.len());
+        assert!(
+            body == answer.as_bytes(),
+            "the answer comes back byte for byte"
+        );
+        assert_eq!(st.slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn v2_refused_paths_never_reach_the_local_server() {
+        let v: Value = serde_json::from_str(VECTORS_V2).unwrap();
+        let local = MockServer::start().await;
+        let st = state(&local.uri(), None, 4, true);
+        let refused = v["refused_paths"]["2"].as_array().unwrap();
+        assert!(!refused.is_empty());
+        for (i, p) in refused.iter().enumerate() {
+            let (m, p) = (p[0].as_str().unwrap(), p[1].as_str().unwrap());
+            let tok = good(&format!("r-{i}"));
+            let (status, body) = send(st.clone(), req(m, p, Some(&tok), EMBED)).await;
+            assert_eq!(status, 404, "{m} {p}");
+            assert_eq!(
+                as_json(&body),
+                json!({"error":{"code":"path_not_allowed"}}),
+                "{m} {p}"
+            );
+        }
+        assert!(local.received_requests().await.unwrap().is_empty());
+        assert_eq!(st.slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn embeddings_need_a_valid_unused_token() {
+        let local = MockServer::start().await;
+        embeddings_mock(&local, "{}".into()).await;
+        let st = state(&local.uri(), None, 4, true);
+        let cases = [
+            (None, "missing"),
+            (Some(token("r-1", NOW - 31)), "expired"),
+            (Some(token("r-1", NOW + 200)), "lifetime_too_long"),
+            (Some("a.b".to_string()), "malformed"),
+        ];
+        for (tok, reason) in cases {
+            let (status, body) = send(
+                st.clone(),
+                req("POST", "/v1/embeddings", tok.as_deref(), EMBED),
+            )
+            .await;
+            assert_eq!(status, 502, "{reason}");
+            assert_eq!(
+                as_json(&body),
+                json!({"error":{"code":"request_token_refused","reason":reason}})
+            );
+        }
+        assert!(local.received_requests().await.unwrap().is_empty());
+        // Single use, as for chat.
+        let t = good("r-9");
+        let (first, _) = send(st.clone(), req("POST", "/v1/embeddings", Some(&t), EMBED)).await;
+        assert_eq!(first, 200);
+        let (status, body) = send(st, req("POST", "/v1/embeddings", Some(&t), EMBED)).await;
+        assert_eq!(status, 502);
+        assert_eq!(as_json(&body)["error"]["reason"], "replayed");
+        assert_eq!(local.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn embeddings_refused_before_welcome() {
+        let local = MockServer::start().await;
+        let st = state(&local.uri(), None, 4, true);
+        *st.verifier.lock().await = None;
+        let (status, body) =
+            send(st, req("POST", "/v1/embeddings", Some(&good("r-1")), EMBED)).await;
+        assert_eq!(status, 502);
+        assert_eq!(as_json(&body)["error"]["reason"], "no_gateway_key");
+        assert!(local.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn embeddings_body_over_the_cap_is_refused() {
+        let local = MockServer::start().await;
+        embeddings_mock(&local, "{}".into()).await;
+        let st = state(&local.uri(), None, 4, true);
+        // Declared too large.
+        let mut r = req("POST", "/v1/embeddings", Some(&good("r-1")), b"");
+        r.headers_mut().insert(
+            "content-length",
+            (MAX_BODY_BYTES + 1).to_string().parse().unwrap(),
+        );
+        let (resp, _conn) = open(st.clone(), r).await;
+        assert_eq!(resp.status().as_u16(), 413);
+        // Streamed past the cap without a declared length.
+        let mib = Bytes::from(vec![b'x'; 1024 * 1024]);
+        let chunks = (0..17).map(move |_| Ok::<_, Infallible>(Frame::data(mib.clone())));
+        let r = hyper::Request::post("/v1/embeddings")
+            .header("x-quome-request-token", good("r-2"))
+            .body(StreamBody::new(futures_util::stream::iter(chunks)))
+            .unwrap();
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve_stream(b, st.clone()));
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(a))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let resp = tokio::time::timeout(Duration::from_secs(10), tx.send_request(r))
+            .await
+            .expect("the proxy answers within 10 s")
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 413);
+        assert!(local.received_requests().await.unwrap().is_empty());
+        assert_eq!(st.slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn embeddings_headers_are_handled_as_for_chat() {
+        let local = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("connection", "x-hop-out")
+                    .insert_header("x-hop-out", "1")
+                    .insert_header("x-keep-out", "1"),
+            )
+            .mount(&local)
+            .await;
+        let st = state(&local.uri(), Some("Bearer local-k"), 4, true);
+        let mut r = req("POST", "/v1/embeddings", Some(&good("r-1")), EMBED);
+        let h = r.headers_mut();
+        h.insert("authorization", "Bearer caller".parse().unwrap());
+        h.insert("x-quome-other", "1".parse().unwrap());
+        h.insert("connection", "x-hop-in, close".parse().unwrap());
+        h.insert("x-hop-in", "1".parse().unwrap());
+        h.insert("x-keep-in", "1".parse().unwrap());
+        let (resp, _conn) = open(st, r).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(resp.headers().get("x-hop-out").is_none());
+        assert_eq!(resp.headers()["x-keep-out"], "1");
+        let seen = local.received_requests().await.unwrap();
+        let auth: Vec<_> = seen[0].headers.get_all("authorization").iter().collect();
+        assert_eq!(auth, vec!["Bearer local-k"]);
+        assert!(seen[0].headers.get("x-quome-request-token").is_none());
+        assert!(seen[0].headers.get("x-quome-other").is_none());
+        assert!(seen[0].headers.get("x-hop-in").is_none());
+        assert!(seen[0].headers.get("x-keep-in").is_some());
+    }
+
+    #[tokio::test]
+    async fn embeddings_with_the_local_server_down_is_502_fast() {
+        let (url, l) = raw_local().await;
+        drop(l);
+        let st = state(&url, None, 4, true);
+        let t0 = Instant::now();
+        let (status, body) = send(
+            st.clone(),
+            req("POST", "/v1/embeddings", Some(&good("r-1")), EMBED),
+        )
+        .await;
+        assert!(t0.elapsed() < Duration::from_millis(2500));
+        assert_eq!(status, 502);
+        assert_eq!(
+            as_json(&body),
+            json!({"error":{"code":"local_server_unreachable"}})
+        );
+        assert_eq!(st.slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn embeddings_share_the_concurrency_limit() {
+        let (url, l) = raw_local().await;
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (seen_tx, seen_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            read_head(&mut s).await;
+            let _ = seen_tx.send(());
+            let _ = release_rx.await;
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let st = state(&url, None, 1, true);
+        let first = tokio::spawn(send(
+            st.clone(),
+            req("POST", "/v1/embeddings", Some(&good("r-1")), EMBED),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("the first request reaches the local server")
+            .unwrap();
+        let (status, body) = send(
+            st.clone(),
+            req("POST", "/v1/embeddings", Some(&good("r-2")), EMBED),
+        )
+        .await;
+        assert_eq!(status, 429);
+        assert_eq!(as_json(&body), json!({"error":{"code":"machine_busy"}}));
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap().0, 200);
+        assert_eq!(st.slots.available_permits(), 1);
     }
 
     #[tokio::test]
