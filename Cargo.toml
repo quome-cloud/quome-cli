@@ -40,7 +40,9 @@ dirs = "5.0"
 sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.0", features = ["serde", "v4"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core"] }
+# Version 3 for curve25519-dalek >= 5.1.0 (RUSTSEC-2026-0620). No `rand_core` feature: a fresh key
+# is 32 bytes from the OS handed to `SigningKey::from_bytes` (src/cloud/keys.rs).
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 # The ML-DSA-65 half of the opt-in hybrid agent key (`quome connect --hybrid-key`). Pinned
 # exactly, to the version the sign-in service verifies with: the crate is pre-1.0, and what it
 # signs is a wire contract. No default features (no PKCS#8, no randomness of its own): keys are
