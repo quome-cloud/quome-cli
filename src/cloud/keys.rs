@@ -129,10 +129,19 @@ pub fn platform_store() -> Result<Box<dyn KeyStore>, QuomeError> {
     }
 }
 
+/// A fresh Ed25519 key: 32 bytes from the operating system, wiped after use. Panics if the OS has
+/// no randomness, as `SigningKey::generate` did.
+fn fresh_signing_key() -> SigningKey {
+    use rand_core::RngCore as _;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::OsRng.fill_bytes(&mut seed[..]);
+    SigningKey::from_bytes(&seed)
+}
+
 impl AgentKey {
     pub fn generate() -> AgentKey {
         AgentKey {
-            key: SigningKey::generate(&mut rand_core::OsRng),
+            key: fresh_signing_key(),
             hybrid: None,
         }
     }
@@ -140,7 +149,7 @@ impl AgentKey {
     /// An Ed25519 key and, beside it, a fresh hybrid key (`connect --hybrid-key`).
     pub fn generate_hybrid() -> Result<AgentKey, QuomeError> {
         Ok(AgentKey {
-            key: SigningKey::generate(&mut rand_core::OsRng),
+            key: fresh_signing_key(),
             hybrid: Some(HybridKey::generate()?),
         })
     }
